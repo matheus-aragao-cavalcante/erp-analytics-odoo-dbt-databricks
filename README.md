@@ -9,7 +9,9 @@ Follow orders, cash, and inventory from Odoo into a finance and supply cockpit b
 [![Databricks Free Edition](https://img.shields.io/badge/Databricks-Free%20Edition-FF3621?logo=databricks&logoColor=white)](docs/databricks-free-edition.md)
 [![DuckDB](https://img.shields.io/badge/DuckDB-local%20%26%20CI-FFF000?logo=duckdb&logoColor=black)](https://duckdb.org/)
 
-> **Presentation preview (coming soon):** an animated GIF (`docs/assets/erp-analytics-odoo-dbt-databricks-preview.gif`) and a 1080p MP4 walkthrough (`presentation/erp-analytics-odoo-dbt-databricks.mp4`) will be added here.
+![Animated project overview: source system, lakehouse pipeline, dbt lineage, tests and KPIs](docs/assets/erp-analytics-odoo-dbt-databricks-preview.gif)
+
+[1080p MP4](presentation/erp-analytics-odoo-dbt-databricks.mp4) · [Poster PNG](presentation/erp-analytics-odoo-dbt-databricks-poster.png) · [Source of the animation](presentation/index.html): a self-contained canvas page that can export itself to MP4 in Edge or Chrome. Every number it shows comes from this repository's own build.
 
 ## Why this project
 
@@ -198,7 +200,7 @@ The real connector targets self-hosted Odoo 20 Community (`odoo:20.0` with Postg
 
 - Verify bundle deployment, default-storage `COPY INTO`, and incremental builds in a Free Edition workspace.
 - Build the Finance & Supply Cockpit in AI/BI dashboards and export its bundle resource from the workspace.
-- Add the presentation preview and evaluate payment reconciliation, currency and UoM normalization, and a calendar that rolls forward.
+- Evaluate payment reconciliation, currency and UoM normalization, and a calendar that rolls forward.
 
 ## Repository structure
 
@@ -241,3 +243,5 @@ All three repositories share one architecture. An incremental Python extractor l
 ## License
 
 Released under the [MIT License](LICENSE).
+
+Third-party: `presentation/vendor/mediabunny.min.cjs` is [Mediabunny](https://github.com/Vanilagy/mediabunny) 1.66.5, vendored unmodified under the [Mozilla Public License 2.0](presentation/vendor/LICENSE-mediabunny.txt).
