@@ -1,0 +1,61 @@
+name: Odoo to Databricks
+
+"on":
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "0 9 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: erp-analytics-databricks-free
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    env:
+      DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_CATALOG: ${{ vars.DATABRICKS_CATALOG || 'workspace' }}
+      DATABRICKS_SCHEMA: ${{ vars.DATABRICKS_SCHEMA || 'erp_analytics' }}
+      BUNDLE_VAR_catalog: ${{ vars.DATABRICKS_CATALOG || 'workspace' }}
+      BUNDLE_VAR_schema: ${{ vars.DATABRICKS_SCHEMA || 'erp_analytics' }}
+      BUNDLE_VAR_warehouse_id: ${{ vars.DATABRICKS_WAREHOUSE_ID }}
+      LANDING_DIR: data/live/landing
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install locked Python dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install dbt packages for bundle sync
+        working-directory: dbt
+        run: dbt deps --profiles-dir .
+      - uses: databricks/setup-cli@1bca69a5e7bb003a1e8185ee32366bf05d3acbad # v1.30.0
+      - name: Deploy bundle and provision the landing Volume
+        env:
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: databricks bundle deploy -t free
+      - name: Extract Odoo records to Parquet
+        env:
+          ODOO_URL: ${{ vars.ODOO_URL }}
+          ODOO_DB: ${{ vars.ODOO_DB }}
+          ODOO_API_KEY: ${{ secrets.ODOO_API_KEY }}
+          ODOO_VERSION: ${{ vars.ODOO_VERSION || '20' }}
+          ODOO_PROTOCOL: ${{ vars.ODOO_PROTOCOL || 'json2' }}
+          ODOO_LOGIN: ${{ vars.ODOO_LOGIN }}
+        run: python -m ingestion extract
+      - name: Upload Parquet to the landing Volume
+        env:
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: python -m ingestion upload
+      - name: Run the Databricks dbt job
+        env:
+          DATABRICKS_TOKEN: ${{ secrets.DATABRICKS_TOKEN }}
+        run: databricks bundle run -t free dbt_build

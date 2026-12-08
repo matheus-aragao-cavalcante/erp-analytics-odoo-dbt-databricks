@@ -1,0 +1,15 @@
+data/
+.venv/
+.uv-cache/
+dbt/target/
+dbt/dbt_packages/
+dbt/logs/
+dbt/.user.yml
+.databricks/
+*.duckdb
+*.duckdb.wal
+.env
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/

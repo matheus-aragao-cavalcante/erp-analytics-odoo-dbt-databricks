@@ -1,0 +1,326 @@
+version: 2
+
+models:
+  - name: stg_odoo__partners
+    description: Current deduplicated Odoo partner records (customers and vendors) with normalized VAT, duplicate-VAT canonical mapping, city fallback, and extracted customer segment.
+    columns:
+      - name: partner_id
+        description: Primary key from Odoo res.partner.
+        data_tests:
+          - unique
+          - not_null
+      - name: canonical_partner_id
+        description: Lowest partner_id sharing the same normalized VAT, resolving duplicate legal-entity records.
+        data_tests:
+          - not_null
+      - name: is_duplicate_vat
+        description: True when this partner record shares a VAT with an earlier canonical partner_id.
+        data_tests:
+          - not_null
+      - name: customer_segment
+        description: >-
+          B2B customer segment parsed from a known 'segment:' prefix of partner_ref (supermarket, convenience,
+          restaurant, institutional); other customers get 'unknown' and non-customers null.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [supermarket, convenience, restaurant, institutional, unknown]
+      - name: city
+        description: Partner city with missing values standardized to 'Unknown'.
+        data_tests:
+          - not_null
+
+  - name: stg_odoo__product_categories
+    description: Current deduplicated Odoo product category master records.
+    columns:
+      - name: category_id
+        description: Primary key from Odoo product.category.
+        data_tests:
+          - unique
+          - not_null
+      - name: category_name
+        description: Category display name.
+        data_tests:
+          - not_null
+
+  - name: stg_odoo__products
+    description: Current deduplicated Odoo product records retaining archived products referenced by historical transactions, with normalized uppercase trimmed SKUs.
+    columns:
+      - name: product_id
+        description: Primary key from Odoo product.product.
+        data_tests:
+          - unique
+          - not_null
+      - name: sku
+        description: >-
+          Uppercase, whitespace-trimmed product SKU derived from default_code. Odoo enforces neither presence nor
+          uniqueness of default_code, so these tests warn on live Databricks builds.
+        data_tests:
+          - unique:
+              config:
+                severity: "{{ 'warn' if target.type == 'databricks' else 'error' }}"
+          - not_null:
+              config:
+                severity: "{{ 'warn' if target.type == 'databricks' else 'error' }}"
+      - name: category_id
+        description: Foreign key to stg_odoo__product_categories.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__product_categories')
+                field: category_id
+      - name: standard_price
+        description: Current product unit cost (BRL).
+        data_tests:
+          - not_null
+      - name: list_price
+        description: Current product list price (BRL).
+        data_tests:
+          - not_null
+
+  - name: stg_odoo__product_versions
+    description: Deduplicated product CDC version history at (product_id, updated_at) grain for historical cost-of-sale recovery.
+    columns:
+      - name: product_version_key
+        description: Surrogate key for (product_id, updated_at).
+        data_tests:
+          - unique
+          - not_null
+      - name: product_id
+        description: Product identifier.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__products')
+                field: product_id
+      - name: standard_price
+        description: Product standard cost at this version timestamp (BRL).
+        data_tests:
+          - not_null
+      - name: updated_at
+        description: Source write_date of this product version.
+        data_tests:
+          - not_null
+
+  - name: stg_odoo__sale_orders
+    description: Current deduplicated Odoo sales order headers.
+    columns:
+      - name: sale_order_id
+        description: Primary key from Odoo sale.order.
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        description: Foreign key to customer partner record.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__partners')
+                field: partner_id
+      - name: order_state
+        description: Odoo sales order lifecycle state.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [draft, sent, sale, cancel]
+      - name: order_date
+        description: Calendar date of the sales order.
+        data_tests:
+          - not_null
+
+  - name: stg_odoo__sale_order_lines
+    description: Current deduplicated Odoo sales order merchandise lines (display/note rows excluded).
+    columns:
+      - name: sale_order_line_id
+        description: Primary key from Odoo sale.order.line.
+        data_tests:
+          - unique
+          - not_null
+      - name: sale_order_id
+        description: Foreign key to stg_odoo__sale_orders.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__sale_orders')
+                field: sale_order_id
+      - name: product_id
+        description: Foreign key to stg_odoo__products.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__products')
+                field: product_id
+
+  - name: stg_odoo__purchase_orders
+    description: Current deduplicated Odoo purchase order headers with Odoo 17/18 'done' normalized to 'purchase' + is_locked=true.
+    columns:
+      - name: purchase_order_id
+        description: Primary key from Odoo purchase.order.
+        data_tests:
+          - unique
+          - not_null
+      - name: vendor_id
+        description: Foreign key to vendor partner record.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__partners')
+                field: partner_id
+      - name: order_state
+        description: Normalized purchase order state.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [draft, sent, to approve, purchase, cancel]
+
+  - name: stg_odoo__purchase_order_lines
+    description: Current deduplicated Odoo purchase order merchandise lines (display/note rows excluded).
+    columns:
+      - name: purchase_order_line_id
+        description: Primary key from Odoo purchase.order.line.
+        data_tests:
+          - unique
+          - not_null
+      - name: purchase_order_id
+        description: Foreign key to stg_odoo__purchase_orders.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__purchase_orders')
+                field: purchase_order_id
+      - name: product_id
+        description: Foreign key to stg_odoo__products.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__products')
+                field: product_id
+
+  - name: stg_odoo__invoices
+    description: Current deduplicated Odoo customer invoices, customer credit notes, and vendor bills.
+    columns:
+      - name: invoice_id
+        description: Primary key from Odoo account.move.
+        data_tests:
+          - unique
+          - not_null
+      - name: partner_id
+        description: Foreign key to customer or vendor partner record.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__partners')
+                field: partner_id
+      - name: payment_term_id
+        description: Odoo account.payment.term id (sequential per database, so never used as a join key).
+      - name: payment_term_name
+        description: Odoo payment term display name, validated against seed_payment_terms by name.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('seed_payment_terms')
+                field: payment_term_name
+              config:
+                severity: "{{ 'warn' if target.type == 'databricks' else 'error' }}"
+      - name: move_type
+        description: Accounting document type.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [out_invoice, out_refund, in_invoice]
+      - name: invoice_state
+        description: Document posting state.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [draft, posted, cancel]
+      - name: payment_state
+        description: Settlement status including Odoo 18-20 'blocked' state.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [not_paid, in_payment, paid, partial, reversed, invoicing_legacy, blocked]
+
+  - name: stg_odoo__invoice_versions
+    description: Deduplicated invoice CDC version history at (invoice_id, updated_at) grain for payment settlement timing and point-in-time month-end AR/AP aging.
+    columns:
+      - name: invoice_version_key
+        description: Surrogate key for (invoice_id, updated_at).
+        data_tests:
+          - unique
+          - not_null
+      - name: invoice_id
+        description: Foreign key to stg_odoo__invoices.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__invoices')
+                field: invoice_id
+
+  - name: stg_odoo__invoice_lines
+    description: Current deduplicated product lines from Odoo account.move.line (display_type='product').
+    columns:
+      - name: invoice_line_id
+        description: Primary key from Odoo account.move.line.
+        data_tests:
+          - unique
+          - not_null
+      - name: invoice_id
+        description: Foreign key to stg_odoo__invoices.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__invoices')
+                field: invoice_id
+      - name: product_id
+        description: >-
+          Foreign key to stg_odoo__products. Odoo allows product-type invoice lines without a product, so
+          not_null warns on live Databricks builds.
+        data_tests:
+          - not_null:
+              config:
+                severity: "{{ 'warn' if target.type == 'databricks' else 'error' }}"
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__products')
+                field: product_id
+
+  - name: stg_odoo__stock_moves
+    description: Current deduplicated completed (state='done') Odoo stock movements enriched with source/destination usages and warehouses.
+    columns:
+      - name: stock_move_id
+        description: Primary key from Odoo stock.move.
+        data_tests:
+          - unique
+          - not_null
+      - name: product_id
+        description: Foreign key to stg_odoo__products.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__products')
+                field: product_id
+      - name: move_state
+        description: Movement state (always 'done').
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [done]

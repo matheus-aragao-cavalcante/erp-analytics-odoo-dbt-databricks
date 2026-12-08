@@ -1,0 +1,224 @@
+version: 2
+
+models:
+  - name: int_product_cost_history
+    description: SCD Type 2 effective-dated history of product standard_price and list_price collapsed to real price/cost transitions for historical margin costing.
+    columns:
+      - name: product_cost_version_key
+        description: Surrogate key for (product_id, valid_from).
+        data_tests:
+          - unique
+          - not_null
+      - name: product_id
+        description: Product identifier.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__products')
+                field: product_id
+      - name: standard_price
+        description: Effective unit standard cost during [valid_from, valid_to) in BRL.
+        data_tests:
+          - not_null
+      - name: valid_from
+        description: Inclusive start timestamp for this cost version.
+        data_tests:
+          - not_null
+      - name: valid_to
+        description: Exclusive end timestamp for this cost version (9999-12-31 23:59:59 when current).
+        data_tests:
+          - not_null
+
+  - name: int_sales_lines_costed
+    description: Sales order lines joined to their order header and costed using the product standard_price valid on the order timestamp (order_at within [valid_from, valid_to)).
+    columns:
+      - name: sale_order_line_id
+        description: Primary key from Odoo sale.order.line.
+        data_tests:
+          - unique
+          - not_null
+      - name: unit_cost
+        description: Product unit standard_price effective at order_at (BRL).
+        data_tests:
+          - not_null
+      - name: net_revenue
+        description: Delivered sales revenue net of line discount (BRL).
+        data_tests:
+          - not_null
+      - name: cogs
+        description: Cost of delivered units valued at unit_cost (BRL).
+        data_tests:
+          - not_null
+      - name: gross_margin
+        description: Net revenue minus COGS (BRL).
+        data_tests:
+          - not_null
+
+  - name: int_inventory_movements
+    description: Daily signed inventory movements at (product_id, warehouse_id, move_date) grain with inflows and outflows split across inter-warehouse transfers.
+    columns:
+      - name: inventory_movement_key
+        description: Surrogate key for (product_id, warehouse_id, move_date).
+        data_tests:
+          - unique
+          - not_null
+      - name: product_id
+        description: Product identifier.
+        data_tests:
+          - not_null
+      - name: warehouse_id
+        description: Internal warehouse identifier.
+        data_tests:
+          - not_null
+      - name: move_date
+        description: Calendar date of the inventory movement.
+        data_tests:
+          - not_null
+
+  - name: int_invoice_settlement
+    description: >-
+      Settlement timing and overdue metrics per invoice derived from CDC version history and invoice/due dates
+      (reconciled against seed_payment_terms during dbt build tests). as_of_date, the latest invoice extraction
+      date, is the shared anchor for days_past_due and for the snapshot dates of the monthly finance marts.
+    columns:
+      - name: invoice_id
+        description: Primary key from Odoo account.move.
+        data_tests:
+          - unique
+          - not_null
+      - name: paid_date
+        description: >-
+          First observed date of the current paid streak; null unless the invoice is currently posted and paid.
+      - name: payment_term_days
+        description: Effective payment term duration in calendar days derived from due_date minus invoice_date (0 when either date is null).
+        data_tests:
+          - not_null
+      - name: days_past_due
+        description: Calendar days past due date as of the latest extraction date (0 when paid or not yet due).
+        data_tests:
+          - not_null
+
+  - name: int_invoice_version_history
+    description: >-
+      Daily SCD Type 2 effective-date ranges of invoice versions across all states (one version per invoice and
+      day, the latest of the day). Windows are computed before any state filter, so a posted version closes when
+      the invoice is cancelled or reset to draft; point-in-time AR aging and working capital consumers keep only
+      invoice_state = 'posted' rows.
+    columns:
+      - name: invoice_version_day_key
+        description: Surrogate key for (invoice_id, valid_from_date).
+        data_tests:
+          - unique
+          - not_null
+      - name: invoice_id
+        description: Invoice identifier.
+        data_tests:
+          - not_null
+      - name: invoice_state
+        description: Document state of this version (draft, posted, cancel).
+        data_tests:
+          - not_null
+      - name: valid_from_date
+        description: Inclusive calendar date when this version became active (the first version is backdated to invoice_date).
+        data_tests:
+          - not_null
+      - name: valid_to_date
+        description: Exclusive calendar date when this version was superseded (9999-12-31 when current).
+        data_tests:
+          - not_null
+
+unit_tests:
+  - name: ut_cost_at_order_date_scd2_boundaries
+    description: Verify half-open [valid_from, valid_to) SCD2 cost join matches exact boundary timestamps without fan-out and zeroes cancelled revenue/COGS.
+    model: int_sales_lines_costed
+    given:
+      - input: ref('int_product_cost_history')
+        format: dict
+        rows:
+          - {product_id: 1, standard_price: 10.00, valid_from: "2025-01-01 00:00:00", valid_to: "2025-02-01 00:00:00"}
+          - {product_id: 1, standard_price: 15.00, valid_from: "2025-02-01 00:00:00", valid_to: "9999-12-31 23:59:59"}
+      - input: ref('stg_odoo__products')
+        format: dict
+        rows:
+          - {product_id: 1, standard_price: 15.00}
+      - input: ref('stg_odoo__sale_orders')
+        format: dict
+        rows:
+          - {sale_order_id: 10, order_name: "SO000010", customer_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", order_at: "2025-01-01 00:00:00", order_date: "2025-01-01", order_state: "sale", updated_at: "2025-01-01 00:00:00"}
+          - {sale_order_id: 11, order_name: "SO000011", customer_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", order_at: "2025-01-31 23:59:59", order_date: "2025-01-31", order_state: "sale", updated_at: "2025-01-31 23:59:59"}
+          - {sale_order_id: 12, order_name: "SO000012", customer_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", order_at: "2025-02-01 00:00:00", order_date: "2025-02-01", order_state: "sale", updated_at: "2025-02-01 00:00:00"}
+          - {sale_order_id: 13, order_name: "SO000013", customer_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", order_at: "2025-02-15 12:00:00", order_date: "2025-02-15", order_state: "cancel", updated_at: "2025-02-15 12:00:00"}
+      - input: ref('stg_odoo__sale_order_lines')
+        format: dict
+        rows:
+          - {sale_order_line_id: 101, sale_order_id: 10, product_id: 1, ordered_qty: 10.0, delivered_qty: 10.0, unit_price: 20.00, discount_pct: 0.0, line_subtotal: 200.00, updated_at: "2025-01-01 02:00:00"}
+          - {sale_order_line_id: 102, sale_order_id: 11, product_id: 1, ordered_qty: 10.0, delivered_qty: 10.0, unit_price: 20.00, discount_pct: 10.0, line_subtotal: 180.00, updated_at: "2025-01-31 23:59:59"}
+          - {sale_order_line_id: 103, sale_order_id: 12, product_id: 1, ordered_qty: 10.0, delivered_qty: 10.0, unit_price: 20.00, discount_pct: 0.0, line_subtotal: 200.00, updated_at: "2025-02-01 02:00:00"}
+          - {sale_order_line_id: 104, sale_order_id: 13, product_id: 1, ordered_qty: 10.0, delivered_qty: 5.0, unit_price: 20.00, discount_pct: 0.0, line_subtotal: 200.00, updated_at: "2025-02-15 12:00:00"}
+    expect:
+      format: dict
+      rows:
+        - {sale_order_line_id: 101, unit_cost: 10.00, gross_amount: 200.00, discount_amount: 0.00, net_revenue: 200.00, cogs: 100.00, gross_margin: 100.00, is_cancelled: false}
+        - {sale_order_line_id: 102, unit_cost: 10.00, gross_amount: 200.00, discount_amount: 20.00, net_revenue: 180.00, cogs: 100.00, gross_margin: 80.00, is_cancelled: false}
+        - {sale_order_line_id: 103, unit_cost: 15.00, gross_amount: 200.00, discount_amount: 0.00, net_revenue: 200.00, cogs: 150.00, gross_margin: 50.00, is_cancelled: false}
+        - {sale_order_line_id: 104, unit_cost: 15.00, gross_amount: 0.00, discount_amount: 0.00, net_revenue: 0.00, cogs: 0.00, gross_margin: 0.00, is_cancelled: true}
+
+  - name: ut_invoice_version_history_closes_posted_window_on_cancel
+    description: >-
+      Verify validity windows span all states: a posted invoice later cancelled, and one later reset to draft, close
+      their posted window on the day of the change (so a later month-end no longer counts the residual), and
+      same-day versions collapse to the latest one.
+    model: int_invoice_version_history
+    given:
+      - input: ref('stg_odoo__invoice_versions')
+        format: dict
+        rows:
+          - {invoice_id: 1, partner_id: 1, move_type: "out_invoice", invoice_state: "posted", payment_state: "not_paid", invoice_date: "2025-06-05", due_date: "2025-07-05", amount_total: 100.00, amount_residual: 100.00, updated_at: "2025-06-05 10:00:00"}
+          - {invoice_id: 1, partner_id: 1, move_type: "out_invoice", invoice_state: "cancel", payment_state: "not_paid", invoice_date: "2025-06-05", due_date: "2025-07-05", amount_total: 100.00, amount_residual: 100.00, updated_at: "2025-07-10 09:00:00"}
+          - {invoice_id: 2, partner_id: 2, move_type: "out_invoice", invoice_state: "posted", payment_state: "not_paid", invoice_date: "2025-06-05", due_date: "2025-07-05", amount_total: 200.00, amount_residual: 200.00, updated_at: "2025-06-05 08:00:00"}
+          - {invoice_id: 2, partner_id: 2, move_type: "out_invoice", invoice_state: "posted", payment_state: "partial", invoice_date: "2025-06-05", due_date: "2025-07-05", amount_total: 200.00, amount_residual: 150.00, updated_at: "2025-06-05 16:00:00"}
+          - {invoice_id: 2, partner_id: 2, move_type: "out_invoice", invoice_state: "draft", payment_state: "not_paid", invoice_date: "2025-06-05", due_date: "2025-07-05", amount_total: 200.00, amount_residual: 200.00, updated_at: "2025-06-20 11:00:00"}
+    expect:
+      format: dict
+      rows:
+        - {invoice_id: 1, invoice_state: "posted", amount_residual: 100.00, valid_from_date: "2025-06-05", valid_to_date: "2025-07-10"}
+        - {invoice_id: 1, invoice_state: "cancel", amount_residual: 100.00, valid_from_date: "2025-07-10", valid_to_date: "9999-12-31"}
+        - {invoice_id: 2, invoice_state: "posted", amount_residual: 150.00, valid_from_date: "2025-06-05", valid_to_date: "2025-06-20"}
+        - {invoice_id: 2, invoice_state: "draft", amount_residual: 200.00, valid_from_date: "2025-06-20", valid_to_date: "9999-12-31"}
+
+  - name: ut_invoice_settlement_paid_date_requires_current_paid
+    description: >-
+      Verify paid_date and days_to_pay are null unless the invoice is currently posted and paid (paid then
+      un-reconciled, paid then reset to draft) and date the current paid streak when payment was undone and redone.
+    model: int_invoice_settlement
+    given:
+      - input: ref('stg_odoo__invoices')
+        format: dict
+        rows:
+          - {invoice_id: 1, invoice_state: "posted", payment_state: "paid", invoice_date: "2025-01-01", due_date: "2025-01-29", amount_residual: 0.00, _extracted_at: "2025-02-01 00:00:00"}
+          - {invoice_id: 2, invoice_state: "posted", payment_state: "not_paid", invoice_date: "2025-01-01", due_date: "2025-01-29", amount_residual: 100.00, _extracted_at: "2025-02-01 00:00:00"}
+          - {invoice_id: 3, invoice_state: "draft", payment_state: "not_paid", invoice_date: "2025-01-01", due_date: "2025-01-29", amount_residual: 100.00, _extracted_at: "2025-02-01 00:00:00"}
+          - {invoice_id: 4, invoice_state: "posted", payment_state: "paid", invoice_date: "2025-01-01", due_date: "2025-01-29", amount_residual: 0.00, _extracted_at: "2025-02-01 00:00:00"}
+      - input: ref('stg_odoo__invoice_versions')
+        format: dict
+        rows:
+          - {invoice_id: 1, invoice_state: "posted", payment_state: "not_paid", updated_at: "2025-01-01 09:00:00"}
+          - {invoice_id: 1, invoice_state: "posted", payment_state: "paid", updated_at: "2025-01-10 09:00:00"}
+          - {invoice_id: 2, invoice_state: "posted", payment_state: "not_paid", updated_at: "2025-01-01 09:00:00"}
+          - {invoice_id: 2, invoice_state: "posted", payment_state: "paid", updated_at: "2025-01-08 09:00:00"}
+          - {invoice_id: 2, invoice_state: "posted", payment_state: "not_paid", updated_at: "2025-01-12 09:00:00"}
+          - {invoice_id: 3, invoice_state: "posted", payment_state: "not_paid", updated_at: "2025-01-01 09:00:00"}
+          - {invoice_id: 3, invoice_state: "posted", payment_state: "paid", updated_at: "2025-01-05 09:00:00"}
+          - {invoice_id: 3, invoice_state: "draft", payment_state: "not_paid", updated_at: "2025-01-15 09:00:00"}
+          - {invoice_id: 4, invoice_state: "posted", payment_state: "not_paid", updated_at: "2025-01-01 09:00:00"}
+          - {invoice_id: 4, invoice_state: "posted", payment_state: "paid", updated_at: "2025-01-03 09:00:00"}
+          - {invoice_id: 4, invoice_state: "posted", payment_state: "not_paid", updated_at: "2025-01-06 09:00:00"}
+          - {invoice_id: 4, invoice_state: "posted", payment_state: "paid", updated_at: "2025-01-20 09:00:00"}
+    expect:
+      format: dict
+      rows:
+        - {invoice_id: 1, paid_date: "2025-01-10", days_to_pay: 9}
+        - {invoice_id: 2, paid_date: null, days_to_pay: null}
+        - {invoice_id: 3, paid_date: null, days_to_pay: null}
+        - {invoice_id: 4, paid_date: "2025-01-20", days_to_pay: 19}

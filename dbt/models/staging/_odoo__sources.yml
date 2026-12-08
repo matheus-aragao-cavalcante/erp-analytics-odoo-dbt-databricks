@@ -1,0 +1,36 @@
+version: 2
+
+sources:
+  - name: odoo
+    description: Raw Odoo Community ERP tables landed as Parquet batches and staged into the raw schema via stage_landing.
+    schema: "{{ target.schema }}_raw"
+    config:
+      loaded_at_field: _extracted_at
+      freshness:
+        warn_after:
+          count: 24
+          period: hour
+        error_after:
+          count: 48
+          period: hour
+    tables:
+      - name: res_partner
+        description: Odoo partner master records (B2B customers and suppliers).
+      - name: product_category
+        description: Odoo product category hierarchy records.
+      - name: product_product
+        description: Odoo product variants with template pricing, cost, SKU, and active status versions.
+      - name: sale_order
+        description: Odoo sales order headers.
+      - name: sale_order_line
+        description: Odoo sales order line items.
+      - name: purchase_order
+        description: Odoo purchase order headers.
+      - name: purchase_order_line
+        description: Odoo purchase order line items.
+      - name: account_move
+        description: Odoo accounting moves filtered to customer invoices, customer credit notes, and vendor bills.
+      - name: account_move_line
+        description: Odoo invoice and bill product line items.
+      - name: stock_move
+        description: Completed Odoo stock movements enriched with source/destination location usages and warehouses.

@@ -1,0 +1,33 @@
+version: 2
+
+exposures:
+  - name: finance_and_supply_cockpit
+    label: Finance & Supply Cockpit
+    type: dashboard
+    maturity: medium
+    description: >-
+      Databricks AI/BI dashboard for Cobaltine Wholesale finance and supply-chain
+      leadership, covering historical gross margin at order-date cost, working capital
+      (DSO, DIO, DPO, Cash Conversion Cycle), month-end AR aging, ABC/Pareto SKU
+      concentration, daily inventory days of supply and stockouts, and vendor on-time
+      delivery. Power BI connected to Databricks SQL over ODBC/JDBC is an alternative
+      consumer of the same marts.
+    depends_on:
+      - ref('fct_sales_order_lines')
+      - ref('dim_customers')
+      - ref('dim_products')
+      - ref('dim_date')
+      - ref('fct_invoices')
+      - ref('fct_ar_aging_monthly')
+      - ref('fct_working_capital_monthly')
+      - ref('fct_gross_margin_monthly')
+      - ref('fct_inventory_daily')
+      - ref('fct_purchase_lines')
+      - ref('dim_vendors')
+      - metric('net_revenue')
+      - metric('gross_margin')
+      - metric('gross_margin_pct')
+      - metric('open_receivables')
+    owner:
+      name: Matheus Aragao Cavalcante
+      email: analytics@cobaltine-wholesale.example

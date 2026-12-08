@@ -1,0 +1,16 @@
+version: 2
+
+models:
+  - name: metricflow_time_spine
+    description: Daily calendar spine required by MetricFlow for time-based metric queries.
+    config:
+      tags: ["marts", "semantic"]
+    time_spine:
+      standard_granularity_column: date_day
+    columns:
+      - name: date_day
+        description: Calendar date at day granularity.
+        granularity: day
+        data_tests:
+          - unique
+          - not_null

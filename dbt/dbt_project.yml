@@ -1,0 +1,45 @@
+name: erp_analytics
+version: "1.0.0"
+config-version: 2
+
+profile: erp_analytics
+require-dbt-version: [">=1.12.0", "<1.13.0"]
+
+flags:
+  require_generic_test_arguments_property: true
+
+vars:
+  # Number of days prior to max(inventory_date) reprocessed on incremental fct_inventory_daily runs
+  # to absorb late-arriving Odoo stock moves; older corrections require --full-refresh.
+  inventory_lookback_days: 7
+  # Hours behind max(updated_at) reprocessed on incremental fct_sales_order_lines and fct_invoices runs.
+  # Must exceed the extractor's ten-minute write_date overlap so late-committed rows it rereads are merged;
+  # older corrections require --full-refresh.
+  incremental_lookback_hours: 24
+
+model-paths: ["models"]
+analysis-paths: ["analyses"]
+test-paths: ["tests"]
+seed-paths: ["seeds"]
+macro-paths: ["macros"]
+snapshot-paths: ["snapshots"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+models:
+  erp_analytics:
+    staging:
+      +materialized: view
+      +schema: staging
+    intermediate:
+      +materialized: view
+      +schema: intermediate
+    marts:
+      +materialized: table
+      +schema: marts
+
+seeds:
+  erp_analytics:
+    +schema: seeds

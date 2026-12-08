@@ -1,0 +1,193 @@
+version: 2
+
+models:
+  - name: fct_inventory_daily
+    description: >-
+      Daily inventory balance fact at (product, warehouse, date) grain with running on-hand units,
+      historical-cost valuation, trailing 28-day demand, days of supply, and stockout flag. Each product/warehouse
+      series starts at its first stock move and runs to the latest move date across all products; end-of-day stock
+      is valued at the cost version active just before the next midnight.
+      Incremental runs recompute running balances and reprocess from max(inventory_date) minus
+      var('inventory_lookback_days') (default 7 days) so late-arriving stock moves update recent days;
+      a --full-refresh is required for stock move corrections older than the lookback window.
+    config:
+      tags: ["marts", "supply"]
+    columns:
+      - name: inventory_day_key
+        description: Surrogate primary key for (product_id, warehouse_id, inventory_date).
+        data_tests:
+          - unique
+          - not_null
+      - name: product_id
+        description: Foreign key to dim_products.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_products')
+                field: product_id
+      - name: warehouse_id
+        description: Internal warehouse identifier.
+        data_tests:
+          - not_null
+      - name: inventory_date
+        description: Calendar date of the inventory balance snapshot.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: on_hand_qty
+        description: End-of-day on-hand quantity in the warehouse.
+        data_tests:
+          - not_null
+      - name: inventory_value
+        description: >-
+          End-of-day on-hand quantity valued at the standard_price version active at the end of the day, falling
+          back to the current standard_price before the first captured version (BRL).
+        data_tests:
+          - not_null
+      - name: is_stockout
+        description: True when end-of-day on_hand_qty is less than or equal to zero.
+        data_tests:
+          - not_null
+
+  - name: fct_purchase_lines
+    description: >-
+      Purchase order line fact joined to completed vendor receipts (supplier to internal stock moves, so 2/3-step
+      putaway legs are not double counted) to measure supplier lead time, planned-vs-actual delivery timeliness,
+      and fill rate.
+    config:
+      tags: ["marts", "supply"]
+    columns:
+      - name: purchase_order_line_id
+        description: Primary key matching Odoo purchase.order.line id.
+        data_tests:
+          - unique
+          - not_null
+      - name: vendor_id
+        description: Foreign key to dim_vendors.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_vendors')
+                field: vendor_id
+      - name: product_id
+        description: Foreign key to dim_products.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_products')
+                field: product_id
+      - name: fill_rate
+        description: Ratio of received quantity to ordered quantity clamped to [0, 1].
+
+  - name: dim_vendors
+    description: >-
+      Supplier dimension with lifetime purchase spend, average lead time, fill rate, and on-time delivery rate over
+      confirmed purchase orders (order_state 'purchase'). Includes partners with supplier_rank > 0 and any partner
+      referenced by a purchase order or vendor bill (live Odoo can leave supplier_rank at 0 for such contacts).
+    config:
+      tags: ["marts", "supply"]
+    columns:
+      - name: vendor_id
+        description: Primary key matching Odoo res.partner id for vendor partners.
+        data_tests:
+          - unique
+          - not_null
+      - name: vendor_name
+        description: Supplier display name.
+        data_tests:
+          - not_null
+      - name: on_time_rate
+        description: Share of received purchase lines arriving on or before planned_date (within [0, 1]).
+
+unit_tests:
+  - name: ut_fct_inventory_daily_incremental_lookback
+    description: >-
+      Verify fct_inventory_daily incremental runs skip days older than max(inventory_date) minus
+      inventory_lookback_days (default 7) while reprocessing days inside the lookback window so
+      late-arriving stock moves correct previously loaded balances.
+    model: fct_inventory_daily
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: dict
+        rows:
+          - {inventory_date: "2025-01-11"}
+      - input: ref('dim_date')
+        format: dict
+        rows:
+          - {date_day: "2025-01-01"}
+          - {date_day: "2025-01-04"}
+          - {date_day: "2025-01-10"}
+          - {date_day: "2025-01-12"}
+      - input: ref('int_inventory_movements')
+        format: dict
+        rows:
+          - {product_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", move_date: "2025-01-01", net_qty_change: 100.0, receipt_qty: 100.0, delivery_qty: 0.0, transfer_net_qty: 0.0, adjustment_net_qty: 0.0}
+          - {product_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", move_date: "2025-01-10", net_qty_change: -10.0, receipt_qty: 0.0, delivery_qty: 10.0, transfer_net_qty: 0.0, adjustment_net_qty: 0.0}
+          - {product_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", move_date: "2025-01-12", net_qty_change: -5.0, receipt_qty: 0.0, delivery_qty: 5.0, transfer_net_qty: 0.0, adjustment_net_qty: 0.0}
+      - input: ref('int_product_cost_history')
+        format: dict
+        rows:
+          - {product_id: 1, standard_price: 10.00, valid_from: "2025-01-01 00:00:00", valid_to: "9999-12-31 23:59:59"}
+      - input: ref('stg_odoo__products')
+        format: dict
+        rows:
+          - {product_id: 1, standard_price: 10.00}
+    expect:
+      format: dict
+      rows:
+        - {inventory_date: "2025-01-04", on_hand_qty: 100.0, inventory_value: 1000.00}
+        - {inventory_date: "2025-01-10", on_hand_qty: 90.0, inventory_value: 900.00}
+        - {inventory_date: "2025-01-12", on_hand_qty: 85.0, inventory_value: 850.00}
+
+  - name: ut_fct_inventory_daily_first_move_and_intraday_cost
+    description: >-
+      Verify a product/warehouse series starts at its first stock move (no zero-stock or stockout rows before it)
+      and that an intraday cost change values that day's end-of-day stock at the new cost.
+    model: fct_inventory_daily
+    overrides:
+      macros:
+        # Full-refresh path: an unspecified is_incremental would introspect a relation that unit tests lack.
+        is_incremental: false
+    given:
+      - input: ref('dim_date')
+        format: dict
+        rows:
+          - {date_day: "2025-01-01"}
+          - {date_day: "2025-01-02"}
+          - {date_day: "2025-01-03"}
+          - {date_day: "2025-01-04"}
+      - input: ref('int_inventory_movements')
+        format: dict
+        rows:
+          - {product_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", move_date: "2025-01-01", net_qty_change: 100.0, receipt_qty: 100.0, delivery_qty: 0.0, transfer_net_qty: 0.0, adjustment_net_qty: 0.0}
+          - {product_id: 1, warehouse_id: 1, warehouse_name: "Fortaleza DC", move_date: "2025-01-04", net_qty_change: -10.0, receipt_qty: 0.0, delivery_qty: 10.0, transfer_net_qty: 0.0, adjustment_net_qty: 0.0}
+          - {product_id: 2, warehouse_id: 1, warehouse_name: "Fortaleza DC", move_date: "2025-01-03", net_qty_change: 50.0, receipt_qty: 50.0, delivery_qty: 0.0, transfer_net_qty: 0.0, adjustment_net_qty: 0.0}
+      - input: ref('int_product_cost_history')
+        format: dict
+        rows:
+          - {product_id: 1, standard_price: 10.00, valid_from: "2025-01-01 00:00:00", valid_to: "9999-12-31 23:59:59"}
+          - {product_id: 2, standard_price: 4.00, valid_from: "2025-01-01 00:00:00", valid_to: "2025-01-03 14:30:00"}
+          - {product_id: 2, standard_price: 6.00, valid_from: "2025-01-03 14:30:00", valid_to: "9999-12-31 23:59:59"}
+      - input: ref('stg_odoo__products')
+        format: dict
+        rows:
+          - {product_id: 1, standard_price: 10.00}
+          - {product_id: 2, standard_price: 6.00}
+    expect:
+      format: dict
+      rows:
+        - {product_id: 1, inventory_date: "2025-01-01", on_hand_qty: 100.0, unit_cost: 10.00, inventory_value: 1000.00, is_stockout: false}
+        - {product_id: 1, inventory_date: "2025-01-02", on_hand_qty: 100.0, unit_cost: 10.00, inventory_value: 1000.00, is_stockout: false}
+        - {product_id: 1, inventory_date: "2025-01-03", on_hand_qty: 100.0, unit_cost: 10.00, inventory_value: 1000.00, is_stockout: false}
+        - {product_id: 1, inventory_date: "2025-01-04", on_hand_qty: 90.0, unit_cost: 10.00, inventory_value: 900.00, is_stockout: false}
+        - {product_id: 2, inventory_date: "2025-01-03", on_hand_qty: 50.0, unit_cost: 6.00, inventory_value: 300.00, is_stockout: false}
+        - {product_id: 2, inventory_date: "2025-01-04", on_hand_qty: 50.0, unit_cost: 6.00, inventory_value: 300.00, is_stockout: false}

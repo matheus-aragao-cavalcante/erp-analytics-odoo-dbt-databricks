@@ -1,0 +1,23 @@
+version: 2
+
+seeds:
+  - name: seed_payment_terms
+    description: >-
+      Reference mapping from Odoo payment term names (account.payment.term display name) to net payment term
+      lengths in calendar days. The rows match the synthetic generator's terms. Odoo assigns payment term IDs
+      sequentially per database, so invoices join on the term name; a live deployment maintains this seed for
+      its own net-days terms (see docs/landing_contract.md).
+    config:
+      column_types:
+        payment_term_name: string
+        payment_term_days: int
+    columns:
+      - name: payment_term_name
+        description: Odoo payment term display name, the join key used by invoice tests.
+        data_tests:
+          - unique
+          - not_null
+      - name: payment_term_days
+        description: Standard net payment term duration in days.
+        data_tests:
+          - not_null

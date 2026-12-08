@@ -1,0 +1,344 @@
+version: 2
+
+models:
+  - name: dim_date
+    description: Calendar dimension covering the full order, invoicing, due-date, and inventory horizon.
+    config:
+      tags: ["marts", "sales"]
+    columns:
+      - name: date_day
+        description: Primary key calendar date.
+        data_tests:
+          - unique
+          - not_null
+      - name: year_month
+        description: Calendar month label formatted as YYYY-MM.
+        data_tests:
+          - not_null
+      - name: day_of_week
+        description: ISO day of week (1=Monday through 7=Sunday).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5, 6, 7]
+                quote: false
+
+  - name: dim_customers
+    description: >-
+      B2B customer dimension preserving every ERP partner_id while exposing canonical_customer_id and
+      is_duplicate_vat to roll up duplicate legal-entity records. Includes partners with customer_rank > 0 and any
+      partner referenced as the customer of a sales order or customer invoice/credit note (live Odoo can leave
+      customer_rank at 0 for such contacts).
+    config:
+      tags: ["marts", "sales"]
+    columns:
+      - name: customer_id
+        description: Primary key matching Odoo res.partner id for customer partners.
+        data_tests:
+          - unique
+          - not_null
+      - name: canonical_customer_id
+        description: Lowest partner_id sharing the same normalized VAT.
+        data_tests:
+          - not_null
+      - name: is_duplicate_vat
+        description: True when this customer record duplicates another legal entity's VAT.
+        data_tests:
+          - not_null
+      - name: customer_segment
+        description: Wholesale buyer segment.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [supermarket, convenience, restaurant, institutional, unknown]
+
+  - name: dim_products
+    description: Product dimension retaining archived SKUs for historical integrity, enriched with trailing 12-month revenue and ABC Pareto class (A=80%, B=15%, C=5%).
+    config:
+      tags: ["marts", "sales"]
+    columns:
+      - name: product_id
+        description: Primary key matching Odoo product.product id.
+        data_tests:
+          - unique
+          - not_null
+      - name: sku
+        description: >-
+          Normalized uppercase trimmed SKU code. Odoo does not require a unique default_code, so these tests
+          warn on live Databricks builds.
+        data_tests:
+          - unique:
+              config:
+                severity: "{{ 'warn' if target.type == 'databricks' else 'error' }}"
+          - not_null:
+              config:
+                severity: "{{ 'warn' if target.type == 'databricks' else 'error' }}"
+      - name: abc_class
+        description: Pareto revenue tier on trailing 12-month delivered net revenue (A=top 80%, B=next 15%, C=bottom 5% or zero).
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [A, B, C]
+
+  - name: fct_sales_order_lines
+    description: >-
+      Sales order line fact costed at the historical product standard_price valid on the order timestamp, providing
+      net revenue, discounts, COGS, and gross margin. Incremental runs reprocess lines updated within
+      var('incremental_lookback_hours') (default 24) of the current max(updated_at), so late-committed rows reread
+      by the extractor's ten-minute overlap are merged; older corrections require --full-refresh.
+    config:
+      contract:
+        enforced: true
+      tags: ["marts", "sales"]
+      meta:
+        owner: analytics-engineering
+    semantic_model:
+      enabled: true
+    agg_time_dimension: order_date
+    columns:
+      - name: sale_order_line_id
+        description: Primary key matching Odoo sale.order.line id.
+        data_type: bigint
+        constraints:
+          - type: not_null
+        entity:
+          type: primary
+          name: sale_order_line
+        data_tests:
+          - unique
+          - not_null
+      - name: sale_order_id
+        description: Sales order header identifier.
+        data_type: bigint
+        constraints:
+          - type: not_null
+      - name: order_name
+        description: Human-readable Odoo sales order reference (e.g., SO000001).
+        data_type: string
+      - name: customer_id
+        description: Foreign key to dim_customers.
+        data_type: bigint
+        constraints:
+          - type: not_null
+        entity:
+          type: foreign
+          name: customer
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_id
+      - name: product_id
+        description: Foreign key to dim_products.
+        data_type: bigint
+        constraints:
+          - type: not_null
+        entity:
+          type: foreign
+          name: product
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_products')
+                field: product_id
+      - name: warehouse_id
+        description: Fulfilling warehouse identifier.
+        data_type: bigint
+        constraints:
+          - type: not_null
+      - name: warehouse_name
+        description: Fulfilling warehouse display name.
+        data_type: string
+        dimension:
+          type: categorical
+      - name: order_date
+        description: Calendar date of the sales order.
+        data_type: date
+        constraints:
+          - type: not_null
+        granularity: day
+        dimension:
+          type: time
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: order_state
+        description: Sales order lifecycle state.
+        data_type: string
+        constraints:
+          - type: not_null
+        dimension:
+          type: categorical
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [draft, sent, sale, cancel]
+      - name: is_cancelled
+        description: True when order_state is 'cancel' (delivered revenue and COGS are zeroed).
+        data_type: boolean
+        constraints:
+          - type: not_null
+        dimension:
+          type: categorical
+      - name: ordered_qty
+        description: Quantity ordered on the sales line.
+        data_type: double
+      - name: delivered_qty
+        description: Quantity delivered (0 for cancelled orders).
+        data_type: double
+      - name: unit_price
+        description: Unit selling price before line discount (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: discount_pct
+        description: Line percentage discount (0 to 100).
+        data_type: double
+      - name: unit_cost
+        description: Product standard_price valid on the order timestamp (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: ordered_amount
+        description: Original ordered line subtotal net of discount (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: gross_amount
+        description: Delivered quantity times unit selling price before discount (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: discount_amount
+        description: Discount granted on delivered units (gross_amount minus net_revenue, BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: net_revenue
+        description: Delivered sales revenue net of line discounts (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: cogs
+        description: Cost of delivered goods valued at order-date standard_price (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: gross_margin
+        description: Net revenue minus COGS (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: gross_margin_pct
+        description: Line gross margin divided by net revenue (null when net_revenue is zero).
+        data_type: double
+      - name: updated_at
+        description: Latest source update timestamp across the line and its order header.
+        data_type: timestamp
+        constraints:
+          - type: not_null
+    metrics:
+      - name: net_revenue
+        label: Net revenue
+        description: Delivered sales revenue net of line discounts (BRL).
+        type: simple
+        agg: sum
+        expr: net_revenue
+      - name: cogs
+        label: Cost of goods sold
+        description: Cost of delivered goods valued at order-date standard_price (BRL).
+        type: simple
+        agg: sum
+        expr: cogs
+      - name: gross_margin
+        label: Gross margin
+        description: Net revenue minus cost of goods sold valued at order-date cost (BRL).
+        type: simple
+        agg: sum
+        expr: gross_margin
+      - name: sales_order_lines
+        label: Sales order lines
+        description: Count of sales order line items.
+        type: simple
+        agg: count
+        expr: 1
+
+metrics:
+  - name: gross_margin_pct
+    label: Gross margin %
+    description: Ratio of gross margin to net revenue across delivered sales lines.
+    type: ratio
+    numerator: gross_margin
+    denominator: net_revenue
+
+unit_tests:
+  - name: ut_products_abc_thresholds
+    description: Verify ABC Pareto classification boundaries (80% / 95%) on trailing 12-month delivered revenue and exclusion of sales older than 12 months.
+    model: dim_products
+    given:
+      - input: ref('stg_odoo__products')
+        format: dict
+        rows:
+          - {product_id: 1, sku: "SKU-0001", product_name: "Item 1", category_id: 1, category_name: "Pasta", uom_name: "Units", list_price: 20.00, standard_price: 10.00, is_storable: true, is_active: true}
+          - {product_id: 2, sku: "SKU-0002", product_name: "Item 2", category_id: 1, category_name: "Pasta", uom_name: "Units", list_price: 20.00, standard_price: 10.00, is_storable: true, is_active: true}
+          - {product_id: 3, sku: "SKU-0003", product_name: "Item 3", category_id: 1, category_name: "Pasta", uom_name: "Units", list_price: 20.00, standard_price: 10.00, is_storable: true, is_active: true}
+          - {product_id: 4, sku: "SKU-0004", product_name: "Item 4", category_id: 1, category_name: "Pasta", uom_name: "Units", list_price: 20.00, standard_price: 10.00, is_storable: true, is_active: true}
+          - {product_id: 5, sku: "SKU-0005", product_name: "Item 5", category_id: 1, category_name: "Pasta", uom_name: "Units", list_price: 20.00, standard_price: 10.00, is_storable: true, is_active: false}
+      - input: ref('stg_odoo__product_categories')
+        format: dict
+        rows:
+          - {category_id: 1, category_name: "Pasta"}
+      - input: ref('int_sales_lines_costed')
+        format: dict
+        rows:
+          - {product_id: 1, order_date: "2026-11-30", order_state: "sale", net_revenue: 500.00}
+          - {product_id: 2, order_date: "2026-06-15", order_state: "sale", net_revenue: 300.00}
+          - {product_id: 3, order_date: "2026-03-10", order_state: "sale", net_revenue: 150.00}
+          - {product_id: 4, order_date: "2025-12-01", order_state: "sale", net_revenue: 50.00}
+          - {product_id: 5, order_date: "2025-10-15", order_state: "sale", net_revenue: 900.00}
+    expect:
+      format: dict
+      rows:
+        - {product_id: 1, trailing_12m_revenue: 500.00, revenue_rank: 1, abc_class: "A"}
+        - {product_id: 2, trailing_12m_revenue: 300.00, revenue_rank: 2, abc_class: "A"}
+        - {product_id: 3, trailing_12m_revenue: 150.00, revenue_rank: 3, abc_class: "B"}
+        - {product_id: 4, trailing_12m_revenue: 50.00, revenue_rank: 4, abc_class: "C"}
+        - {product_id: 5, trailing_12m_revenue: 0.00, revenue_rank: 5, abc_class: "C"}
+
+  - name: ut_fct_sales_order_lines_incremental_lookback
+    description: >-
+      Verify fct_sales_order_lines incremental runs reprocess a line older than the current max(updated_at) but
+      inside incremental_lookback_hours (default 24) and skip a line older than the lookback.
+    model: fct_sales_order_lines
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: dict
+        rows:
+          - {sale_order_line_id: 1, updated_at: "2025-03-10 12:00:00"}
+      - input: ref('int_sales_lines_costed')
+        format: dict
+        rows:
+          - {sale_order_line_id: 1, sale_order_id: 10, customer_id: 1, product_id: 1, warehouse_id: 1, order_date: "2025-03-10", order_state: "sale", is_cancelled: false, net_revenue: 100.00, updated_at: "2025-03-10 12:00:00"}
+          - {sale_order_line_id: 2, sale_order_id: 11, customer_id: 1, product_id: 1, warehouse_id: 1, order_date: "2025-03-09", order_state: "sale", is_cancelled: false, net_revenue: 200.00, updated_at: "2025-03-09 12:00:00"}
+          - {sale_order_line_id: 3, sale_order_id: 12, customer_id: 1, product_id: 1, warehouse_id: 1, order_date: "2025-03-09", order_state: "sale", is_cancelled: false, net_revenue: 300.00, updated_at: "2025-03-09 11:59:59"}
+    expect:
+      format: dict
+      rows:
+        - {sale_order_line_id: 1, net_revenue: 100.00}
+        - {sale_order_line_id: 2, net_revenue: 200.00}

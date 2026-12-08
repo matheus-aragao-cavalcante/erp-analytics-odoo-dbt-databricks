@@ -1,0 +1,23 @@
+bundle:
+  name: erp_analytics
+
+include:
+  - resources/*.yml
+
+sync:
+  include:
+    - dbt/dbt_packages/**
+  exclude:
+    - dbt/profiles.yml
+
+variables:
+  warehouse_id:
+    description: Free Edition SQL warehouse ID (BUNDLE_VAR_warehouse_id)
+  catalog:
+    default: workspace
+  schema:
+    default: erp_analytics
+
+targets:
+  free:
+    default: true

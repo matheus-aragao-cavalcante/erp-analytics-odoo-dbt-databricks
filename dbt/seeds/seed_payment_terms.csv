@@ -1,0 +1,9 @@
+payment_term_name,payment_term_days
+Immediate Payment,0
+15 Days,15
+28 Days,28
+30 Days,30
+42 Days,42
+56 Days,56
+60 Days,60
+90 Days,90

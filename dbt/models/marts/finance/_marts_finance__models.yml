@@ -1,0 +1,606 @@
+version: 2
+
+models:
+  - name: fct_invoices
+    description: >-
+      Customer invoices, credit notes, and vendor bills with payment terms, settlement days, open AR/AP residuals,
+      and days past due as of the latest extraction date. Incremental runs process rows updated within
+      var('incremental_lookback_hours') (default 24) of the current max(updated_at), so late-committed rows reread by
+      the extractor's ten-minute overlap are merged, plus all still-open posted documents (amount_residual > 0) so
+      days_past_due and is_overdue refresh even when an open invoice has no source update. Corrections older than
+      the lookback require --full-refresh.
+    config:
+      contract:
+        enforced: true
+      tags: ["marts", "finance"]
+      meta:
+        owner: analytics-engineering
+    semantic_model:
+      enabled: true
+    agg_time_dimension: invoice_date
+    columns:
+      - name: invoice_id
+        description: Primary key matching Odoo account.move id.
+        data_type: bigint
+        constraints:
+          - type: not_null
+        entity:
+          type: primary
+          name: invoice
+        data_tests:
+          - unique
+          - not_null
+      - name: invoice_number
+        description: Accounting document number (e.g., INV/000001, RFD/000002, BILL/000003).
+        data_type: string
+      - name: partner_id
+        description: Customer or vendor partner identifier.
+        data_type: bigint
+        constraints:
+          - type: not_null
+        entity:
+          type: foreign
+          name: partner
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_odoo__partners')
+                field: partner_id
+      - name: move_type
+        description: Odoo accounting document type.
+        data_type: string
+        constraints:
+          - type: not_null
+        dimension:
+          type: categorical
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [out_invoice, out_refund, in_invoice]
+      - name: invoice_state
+        description: Document posting status.
+        data_type: string
+        constraints:
+          - type: not_null
+        dimension:
+          type: categorical
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [draft, posted, cancel]
+      - name: payment_state
+        description: Settlement status including Odoo 18-20 'blocked'.
+        data_type: string
+        constraints:
+          - type: not_null
+        dimension:
+          type: categorical
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [not_paid, in_payment, paid, partial, reversed, invoicing_legacy, blocked]
+      - name: invoice_origin
+        description: Originating sales order or purchase order reference.
+        data_type: string
+      - name: reversed_invoice_id
+        description: Original invoice_id reversed by a credit note (null for non-reversals).
+        data_type: bigint
+      - name: invoice_date
+        description: >-
+          Document issue date. Null for draft documents: Odoo assigns invoice_date when an invoice or bill is
+          posted, and this fact keeps draft and cancelled documents.
+        data_type: date
+        granularity: day
+        dimension:
+          type: time
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: due_date
+        description: Scheduled payment due date.
+        data_type: date
+      - name: paid_date
+        description: >-
+          First observed date of the current paid streak (payment_state 'paid' on a posted version). Null unless
+          the invoice is currently posted and paid, so an invoice un-reconciled, reset, or cancelled after payment
+          has no stale paid date.
+        data_type: date
+      - name: payment_term_days
+        description: Payment term duration in calendar days.
+        data_type: int
+      - name: amount_untaxed
+        description: Document untaxed subtotal (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: amount_tax
+        description: Document tax amount (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: amount_total
+        description: Document total amount (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: signed_ar_amount
+        description: Signed customer billing amount (+amount_total for out_invoice, -amount_total for out_refund, 0 for in_invoice, BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: amount_residual
+        description: Current unpaid document balance (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: open_ar_residual
+        description: Unpaid balance on posted customer invoices (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: open_ap_residual
+        description: Unpaid balance on posted vendor bills (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: days_to_pay
+        description: Calendar days from invoice_date to paid_date (null unless currently posted and paid).
+        data_type: int
+      - name: days_past_due
+        description: Calendar days past due_date as of the latest extraction date (0 when paid or not yet due).
+        data_type: int
+      - name: is_overdue
+        description: True when the document is posted, has positive residual, and due_date precedes the extraction date.
+        data_type: boolean
+      - name: updated_at
+        description: Latest source write_date of the invoice.
+        data_type: timestamp
+        constraints:
+          - type: not_null
+    metrics:
+      - name: open_receivables
+        label: Open receivables
+        description: Unpaid residual balance across posted customer invoices (BRL).
+        type: simple
+        agg: sum
+        expr: open_ar_residual
+      - name: open_payables
+        label: Open payables
+        description: Unpaid residual balance across posted vendor bills (BRL).
+        type: simple
+        agg: sum
+        expr: open_ap_residual
+      - name: invoices
+        label: Invoices
+        description: Count of accounting documents (customer invoices, credit notes, vendor bills).
+        type: simple
+        agg: count
+        expr: 1
+
+  - name: fct_ar_aging_monthly
+    description: >-
+      Point-in-time accounts receivable aging by customer and month across current, 1-30, 31-60, 61-90, and 90+
+      days past due buckets. Each month is measured at snapshot_date = least(month_end_date, as_of_date), where
+      as_of_date is the latest extraction date; the grid runs from the first posted customer-invoice month through
+      the month containing as_of_date, and is_month_closed flags the month still in progress.
+    config:
+      tags: ["marts", "finance"]
+    columns:
+      - name: ar_aging_month_key
+        description: Surrogate primary key for (month_end_date, customer_id).
+        data_tests:
+          - unique
+          - not_null
+      - name: month_end_date
+        description: Calendar month end of the snapshot month.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_day
+      - name: snapshot_date
+        description: >-
+          Date the balances and days past due are measured at: month_end_date for closed months, otherwise the
+          latest extraction date (as_of_date).
+        data_tests:
+          - not_null
+      - name: is_month_closed
+        description: True when month_end_date is on or before the latest extraction date.
+        data_tests:
+          - not_null
+      - name: customer_id
+        description: Foreign key to dim_customers.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customers')
+                field: customer_id
+      - name: total_open_residual
+        description: Total open AR balance for the customer as of snapshot_date (BRL).
+        data_tests:
+          - not_null
+
+  - name: fct_gross_margin_monthly
+    description: >-
+      Monthly financial gross margin summary combining delivered sales revenue from confirmed orders, discounts,
+      untaxed posted customer credit notes, and order-date COGS.
+    config:
+      tags: ["marts", "finance"]
+    columns:
+      - name: month_start_date
+        description: Primary key calendar month start date.
+        data_tests:
+          - unique
+          - not_null
+      - name: year_month
+        description: Calendar month label (YYYY-MM).
+        data_tests:
+          - not_null
+      - name: order_count
+        description: Confirmed sales orders (order_state 'sale') in the month; draft and sent quotations are excluded.
+      - name: credit_notes_amount
+        description: Untaxed amount of posted customer credit notes dated in the month (BRL).
+      - name: net_revenue_after_credits
+        description: Delivered net sales revenue minus untaxed posted customer credit notes (BRL).
+        data_tests:
+          - not_null
+      - name: gross_margin
+        description: Net revenue after credits minus COGS (BRL).
+        data_tests:
+          - not_null
+      - name: gross_margin_pct
+        description: Gross margin divided by net revenue after credits; null unless net revenue after credits is positive.
+
+  - name: fct_working_capital_monthly
+    description: >-
+      Monthly working capital and Cash Conversion Cycle (CCC) mart over the months with confirmed sales. Balances
+      are measured at snapshot_date = least(month_end_date, as_of_date), where as_of_date is the latest extraction
+      date, and flows cover month_start_date through snapshot_date (days_in_period days).
+      DSO = (Ending AR / Net Credit Sales) * days_in_period;
+      DIO = (Ending Inventory Value / COGS) * days_in_period;
+      DPO = (Ending AP / Vendor Purchases) * days_in_period;
+      CCC = DSO + DIO - DPO.
+    config:
+      contract:
+        enforced: true
+      tags: ["marts", "finance"]
+      meta:
+        owner: analytics-engineering
+    columns:
+      - name: month_start_date
+        description: Primary key calendar month start date.
+        data_type: date
+        constraints:
+          - type: not_null
+        data_tests:
+          - unique
+          - not_null
+      - name: month_end_date
+        description: Calendar month end date used for ending balance snapshots.
+        data_type: date
+        constraints:
+          - type: not_null
+      - name: year_month
+        description: Calendar month label (YYYY-MM).
+        data_type: string
+        constraints:
+          - type: not_null
+      - name: days_in_month
+        description: Number of calendar days in the month (28-31).
+        data_type: int
+        constraints:
+          - type: not_null
+      - name: snapshot_date
+        description: >-
+          Date ending balances are measured at: month_end_date for closed months, otherwise the latest extraction
+          date (as_of_date).
+        data_type: date
+        constraints:
+          - type: not_null
+      - name: is_month_closed
+        description: True when month_end_date is on or before the latest extraction date.
+        data_type: boolean
+        constraints:
+          - type: not_null
+      - name: days_in_period
+        description: >-
+          Calendar days from month_start_date through snapshot_date inclusive (equals days_in_month for closed
+          months); the day count used in the DSO, DIO, and DPO formulas.
+        data_type: int
+        constraints:
+          - type: not_null
+      - name: ending_ar
+        description: Open customer accounts receivable as of snapshot_date (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: ending_ap
+        description: Open vendor accounts payable as of snapshot_date (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: ending_inventory_value
+        description: >-
+          Total on-hand inventory valued at cost from the latest daily inventory balance on or before snapshot_date,
+          carried forward when the last stock move precedes it (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: monthly_credit_sales
+        description: Posted customer invoices minus posted credit notes dated in the month through snapshot_date (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: monthly_cogs
+        description: Cost of goods sold on confirmed orders in the month, valued at order-date cost (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: monthly_purchases
+        description: Posted vendor bills dated in the month through snapshot_date (BRL).
+        data_type: "decimal(18,2)"
+        config:
+          meta:
+            unit: BRL
+      - name: dso_days
+        description: Days Sales Outstanding (ending AR / net credit sales * days_in_period).
+        data_type: double
+      - name: dio_days
+        description: Days Inventory Outstanding (ending inventory value / COGS * days_in_period).
+        data_type: double
+      - name: dpo_days
+        description: Days Payable Outstanding (ending AP / vendor purchases * days_in_period).
+        data_type: double
+      - name: ccc_days
+        description: Cash Conversion Cycle in days (DSO + DIO - DPO).
+        data_type: double
+
+unit_tests:
+  - name: ut_ar_aging_bucket_boundaries
+    description: >-
+      Verify exact AR aging bucket classification at -5, 0, 1, 30, 31, 60, 61, 90, and 91 days past due for a closed
+      month (snapshot_date = month_end_date), and that cancelled versions and posted windows closed before the
+      snapshot are not counted.
+    model: fct_ar_aging_monthly
+    given:
+      - input: ref('dim_date')
+        format: dict
+        rows:
+          - {date_day: "2025-06-30", month_start_date: "2025-06-01", month_end_date: "2025-06-30", year_month: "2025-06", is_month_end: true}
+      - input: ref('int_invoice_settlement')
+        format: dict
+        rows:
+          - {invoice_id: 1, as_of_date: "2025-07-01"}
+      - input: ref('int_invoice_version_history')
+        format: dict
+        rows:
+          - {invoice_id: 1, partner_id: 1, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-06-05", due_date: "2025-07-05", amount_residual: 100.00, valid_from_date: "2025-06-05", valid_to_date: "9999-12-31"}
+          - {invoice_id: 2, partner_id: 2, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-06-02", due_date: "2025-06-30", amount_residual: 100.00, valid_from_date: "2025-06-02", valid_to_date: "9999-12-31"}
+          - {invoice_id: 3, partner_id: 3, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-06-01", due_date: "2025-06-29", amount_residual: 100.00, valid_from_date: "2025-06-01", valid_to_date: "9999-12-31"}
+          - {invoice_id: 4, partner_id: 4, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-05-03", due_date: "2025-05-31", amount_residual: 100.00, valid_from_date: "2025-05-03", valid_to_date: "9999-12-31"}
+          - {invoice_id: 5, partner_id: 5, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-05-02", due_date: "2025-05-30", amount_residual: 100.00, valid_from_date: "2025-05-02", valid_to_date: "9999-12-31"}
+          - {invoice_id: 6, partner_id: 6, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-04-03", due_date: "2025-05-01", amount_residual: 100.00, valid_from_date: "2025-04-03", valid_to_date: "9999-12-31"}
+          - {invoice_id: 7, partner_id: 7, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-04-02", due_date: "2025-04-30", amount_residual: 100.00, valid_from_date: "2025-04-02", valid_to_date: "9999-12-31"}
+          - {invoice_id: 8, partner_id: 8, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-03-04", due_date: "2025-04-01", amount_residual: 100.00, valid_from_date: "2025-03-04", valid_to_date: "9999-12-31"}
+          - {invoice_id: 9, partner_id: 9, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-03-03", due_date: "2025-03-31", amount_residual: 100.00, valid_from_date: "2025-03-03", valid_to_date: "9999-12-31"}
+          - {invoice_id: 10, partner_id: 10, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-06-03", due_date: "2025-07-01", amount_residual: 100.00, valid_from_date: "2025-06-03", valid_to_date: "2025-06-20"}
+          - {invoice_id: 10, partner_id: 10, move_type: "out_invoice", invoice_state: "cancel", invoice_date: "2025-06-03", due_date: "2025-07-01", amount_residual: 100.00, valid_from_date: "2025-06-20", valid_to_date: "9999-12-31"}
+    expect:
+      format: dict
+      rows:
+        - {customer_id: 1, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 100.00, days_1_30_amount: 0.00, days_31_60_amount: 0.00, days_61_90_amount: 0.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 2, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 100.00, days_1_30_amount: 0.00, days_31_60_amount: 0.00, days_61_90_amount: 0.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 3, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 100.00, days_31_60_amount: 0.00, days_61_90_amount: 0.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 4, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 100.00, days_31_60_amount: 0.00, days_61_90_amount: 0.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 5, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 0.00, days_31_60_amount: 100.00, days_61_90_amount: 0.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 6, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 0.00, days_31_60_amount: 100.00, days_61_90_amount: 0.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 7, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 0.00, days_31_60_amount: 0.00, days_61_90_amount: 100.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 8, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 0.00, days_31_60_amount: 0.00, days_61_90_amount: 100.00, days_over_90_amount: 0.00, total_open_residual: 100.00}
+        - {customer_id: 9, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 0.00, days_31_60_amount: 0.00, days_61_90_amount: 0.00, days_over_90_amount: 100.00, total_open_residual: 100.00}
+
+  - name: ut_ar_aging_mid_month_as_of
+    description: >-
+      Verify a mid-month run measures the open month at as_of_date (not the future month end) and that the grid
+      reaches the month containing as_of_date even without new invoices in it. Measured at July 31, customer 1
+      would be 1-30 days and customer 2 would be 31-60 days past due.
+    model: fct_ar_aging_monthly
+    given:
+      - input: ref('dim_date')
+        format: dict
+        rows:
+          - {date_day: "2025-06-30", month_start_date: "2025-06-01", month_end_date: "2025-06-30", year_month: "2025-06", is_month_end: true}
+          - {date_day: "2025-07-31", month_start_date: "2025-07-01", month_end_date: "2025-07-31", year_month: "2025-07", is_month_end: true}
+          - {date_day: "2025-08-31", month_start_date: "2025-08-01", month_end_date: "2025-08-31", year_month: "2025-08", is_month_end: true}
+      - input: ref('int_invoice_settlement')
+        format: dict
+        rows:
+          - {invoice_id: 1, as_of_date: "2025-07-15"}
+          - {invoice_id: 2, as_of_date: "2025-07-15"}
+      - input: ref('int_invoice_version_history')
+        format: dict
+        rows:
+          - {invoice_id: 1, partner_id: 1, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-06-10", due_date: "2025-07-15", amount_residual: 100.00, valid_from_date: "2025-06-10", valid_to_date: "9999-12-31"}
+          - {invoice_id: 2, partner_id: 2, move_type: "out_invoice", invoice_state: "posted", invoice_date: "2025-06-01", due_date: "2025-06-15", amount_residual: 200.00, valid_from_date: "2025-06-01", valid_to_date: "9999-12-31"}
+    expect:
+      format: dict
+      rows:
+        - {month_end_date: "2025-06-30", customer_id: 1, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 100.00, days_1_30_amount: 0.00, days_31_60_amount: 0.00, total_open_residual: 100.00}
+        - {month_end_date: "2025-06-30", customer_id: 2, snapshot_date: "2025-06-30", is_month_closed: true, current_amount: 0.00, days_1_30_amount: 200.00, days_31_60_amount: 0.00, total_open_residual: 200.00}
+        - {month_end_date: "2025-07-31", customer_id: 1, snapshot_date: "2025-07-15", is_month_closed: false, current_amount: 100.00, days_1_30_amount: 0.00, days_31_60_amount: 0.00, total_open_residual: 100.00}
+        - {month_end_date: "2025-07-31", customer_id: 2, snapshot_date: "2025-07-15", is_month_closed: false, current_amount: 0.00, days_1_30_amount: 200.00, days_31_60_amount: 0.00, total_open_residual: 200.00}
+
+  - name: ut_working_capital_ccc_formula
+    description: Verify DSO, DIO, DPO, and Cash Conversion Cycle (CCC = DSO + DIO - DPO) formulas for a closed month including credit-note deduction from monthly credit sales.
+    model: fct_working_capital_monthly
+    given:
+      - input: ref('dim_date')
+        format: dict
+        rows:
+          - {date_day: "2025-06-30", month_start_date: "2025-06-01", year_month: "2025-06", is_month_end: true}
+      - input: ref('int_invoice_settlement')
+        format: dict
+        rows:
+          - {invoice_id: 1, as_of_date: "2025-07-01"}
+      - input: ref('int_invoice_version_history')
+        format: dict
+        rows:
+          - {move_type: "out_invoice", invoice_state: "posted", amount_residual: 4500.00, valid_from_date: "2025-06-10", valid_to_date: "9999-12-31"}
+          - {move_type: "in_invoice", invoice_state: "posted", amount_residual: 1500.00, valid_from_date: "2025-06-12", valid_to_date: "9999-12-31"}
+      - input: ref('stg_odoo__invoices')
+        format: dict
+        rows:
+          - {invoice_date: "2025-06-10", invoice_state: "posted", move_type: "out_invoice", amount_total: 3300.00}
+          - {invoice_date: "2025-06-15", invoice_state: "posted", move_type: "out_refund", amount_total: 300.00}
+          - {invoice_date: "2025-06-12", invoice_state: "posted", move_type: "in_invoice", amount_total: 1500.00}
+      - input: ref('fct_sales_order_lines')
+        format: dict
+        rows:
+          - {order_date: "2025-06-10", order_state: "sale", cogs: 2000.00}
+      - input: ref('fct_inventory_daily')
+        format: dict
+        rows:
+          - {inventory_date: "2025-06-30", inventory_value: 4000.00}
+    expect:
+      format: dict
+      rows:
+        - {month_start_date: "2025-06-01", snapshot_date: "2025-06-30", is_month_closed: true, days_in_month: 30, days_in_period: 30, ending_ar: 4500.00, ending_ap: 1500.00, ending_inventory_value: 4000.00, monthly_credit_sales: 3000.00, monthly_cogs: 2000.00, monthly_purchases: 1500.00, dso_days: 45.0, dio_days: 60.0, dpo_days: 30.0, ccc_days: 75.0}
+
+  - name: ut_working_capital_carry_forward_and_partial_month
+    description: >-
+      Verify ending inventory is carried forward from the latest daily balance on or before snapshot_date when the
+      last stock move precedes the month end (June, closed), and that a mid-month run measures the open month at
+      as_of_date with days_in_period = 15 (July). The June vendor bill paid on July 12 is no longer open at the
+      July 15 snapshot, and the June draft quotation does not affect COGS.
+    model: fct_working_capital_monthly
+    given:
+      - input: ref('dim_date')
+        format: dict
+        rows:
+          - {date_day: "2025-06-30", month_start_date: "2025-06-01", year_month: "2025-06", is_month_end: true}
+          - {date_day: "2025-07-31", month_start_date: "2025-07-01", year_month: "2025-07", is_month_end: true}
+      - input: ref('int_invoice_settlement')
+        format: dict
+        rows:
+          - {invoice_id: 1, as_of_date: "2025-07-15"}
+      - input: ref('int_invoice_version_history')
+        format: dict
+        rows:
+          - {move_type: "out_invoice", invoice_state: "posted", amount_residual: 1500.00, valid_from_date: "2025-06-05", valid_to_date: "9999-12-31"}
+          - {move_type: "in_invoice", invoice_state: "posted", amount_residual: 600.00, valid_from_date: "2025-06-08", valid_to_date: "2025-07-12"}
+          - {move_type: "in_invoice", invoice_state: "posted", amount_residual: 0.00, valid_from_date: "2025-07-12", valid_to_date: "9999-12-31"}
+          - {move_type: "out_invoice", invoice_state: "posted", amount_residual: 1500.00, valid_from_date: "2025-07-03", valid_to_date: "9999-12-31"}
+          - {move_type: "in_invoice", invoice_state: "posted", amount_residual: 300.00, valid_from_date: "2025-07-05", valid_to_date: "9999-12-31"}
+      - input: ref('stg_odoo__invoices')
+        format: dict
+        rows:
+          - {invoice_date: "2025-06-05", invoice_state: "posted", move_type: "out_invoice", amount_total: 3000.00}
+          - {invoice_date: "2025-06-08", invoice_state: "posted", move_type: "in_invoice", amount_total: 1200.00}
+          - {invoice_date: "2025-07-03", invoice_state: "posted", move_type: "out_invoice", amount_total: 1500.00}
+          - {invoice_date: "2025-07-05", invoice_state: "posted", move_type: "in_invoice", amount_total: 300.00}
+      - input: ref('fct_sales_order_lines')
+        format: dict
+        rows:
+          - {order_date: "2025-06-10", order_state: "sale", cogs: 1200.00}
+          - {order_date: "2025-06-11", order_state: "draft", cogs: 0.00}
+          - {order_date: "2025-07-02", order_state: "sale", cogs: 450.00}
+      - input: ref('fct_inventory_daily')
+        format: dict
+        rows:
+          - {inventory_date: "2025-06-10", inventory_value: 5000.00}
+          - {inventory_date: "2025-06-18", inventory_value: 1500.00}
+          - {inventory_date: "2025-06-18", inventory_value: 900.00}
+          - {inventory_date: "2025-07-10", inventory_value: 1350.00}
+    expect:
+      format: dict
+      rows:
+        - {month_start_date: "2025-06-01", snapshot_date: "2025-06-30", is_month_closed: true, days_in_month: 30, days_in_period: 30, ending_ar: 1500.00, ending_ap: 600.00, ending_inventory_value: 2400.00, monthly_credit_sales: 3000.00, monthly_cogs: 1200.00, monthly_purchases: 1200.00, dso_days: 15.0, dio_days: 60.0, dpo_days: 15.0, ccc_days: 60.0}
+        - {month_start_date: "2025-07-01", snapshot_date: "2025-07-15", is_month_closed: false, days_in_month: 31, days_in_period: 15, ending_ar: 3000.00, ending_ap: 300.00, ending_inventory_value: 1350.00, monthly_credit_sales: 1500.00, monthly_cogs: 450.00, monthly_purchases: 300.00, dso_days: 30.0, dio_days: 45.0, dpo_days: 15.0, ccc_days: 60.0}
+
+  - name: ut_gross_margin_credit_notes_and_confirmed_orders
+    description: >-
+      Verify credit notes reduce revenue at their untaxed amount, only confirmed orders count (a draft quotation and a
+      cancelled order are excluded from order_count), and gross_margin_pct is null when credits exceed sales.
+    model: fct_gross_margin_monthly
+    given:
+      - input: ref('fct_sales_order_lines')
+        format: dict
+        rows:
+          - {sale_order_id: 1, order_date: "2025-06-03", order_state: "sale", delivered_qty: 10.0, gross_amount: 1000.00, discount_amount: 100.00, net_revenue: 900.00, cogs: 600.00}
+          - {sale_order_id: 2, order_date: "2025-06-04", order_state: "draft", delivered_qty: 0.0, gross_amount: 0.00, discount_amount: 0.00, net_revenue: 0.00, cogs: 0.00}
+          - {sale_order_id: 3, order_date: "2025-06-05", order_state: "cancel", delivered_qty: 0.0, gross_amount: 0.00, discount_amount: 0.00, net_revenue: 0.00, cogs: 0.00}
+          - {sale_order_id: 4, order_date: "2025-07-02", order_state: "sale", delivered_qty: 1.0, gross_amount: 50.00, discount_amount: 0.00, net_revenue: 50.00, cogs: 40.00}
+      - input: ref('stg_odoo__invoices')
+        format: dict
+        rows:
+          - {invoice_date: "2025-06-20", move_type: "out_refund", invoice_state: "posted", amount_untaxed: 100.00, amount_total: 115.00}
+          - {invoice_date: "2025-06-21", move_type: "out_refund", invoice_state: "draft", amount_untaxed: 999.00, amount_total: 999.00}
+          - {invoice_date: "2025-07-09", move_type: "out_refund", invoice_state: "posted", amount_untaxed: 80.00, amount_total: 92.00}
+      - input: ref('dim_date')
+        format: dict
+        rows:
+          - {month_start_date: "2025-06-01", month_end_date: "2025-06-30", year_month: "2025-06"}
+          - {month_start_date: "2025-07-01", month_end_date: "2025-07-31", year_month: "2025-07"}
+    expect:
+      format: dict
+      rows:
+        - {month_start_date: "2025-06-01", order_count: 1, net_sales_revenue: 900.00, credit_notes_amount: 100.00, net_revenue_after_credits: 800.00, cogs: 600.00, gross_margin: 200.00, gross_margin_pct: 0.25}
+        - {month_start_date: "2025-07-01", order_count: 1, net_sales_revenue: 50.00, credit_notes_amount: 80.00, net_revenue_after_credits: -30.00, cogs: 40.00, gross_margin: -70.00, gross_margin_pct: null}
+
+  - name: ut_fct_invoices_incremental
+    description: >-
+      Verify fct_invoices incremental run skips settled invoices older than max(updated_at) minus
+      incremental_lookback_hours (default 24), reprocesses settled invoices inside that lookback (late-committed
+      rows reread by the extractor overlap), and reprocesses unchanged still-open posted invoices so days_past_due
+      and is_overdue stay fresh as of the latest extraction date.
+    model: fct_invoices
+    overrides:
+      macros:
+        is_incremental: true
+    given:
+      - input: this
+        format: dict
+        rows:
+          - {invoice_id: 1, updated_at: "2025-01-05 00:00:00"}
+          - {invoice_id: 2, updated_at: "2025-01-10 00:00:00"}
+          - {invoice_id: 4, updated_at: "2025-01-03 00:00:00"}
+      - input: ref('stg_odoo__invoices')
+        format: dict
+        rows:
+          - {invoice_id: 1, invoice_number: "INV/000001", partner_id: 1, move_type: "out_invoice", invoice_state: "posted", payment_state: "paid", invoice_origin: "SO1", reversed_invoice_id: null, invoice_date: "2025-01-01", due_date: "2025-01-29", amount_untaxed: 100.00, amount_tax: 0.00, amount_total: 100.00, amount_residual: 0.00, updated_at: "2025-01-05 00:00:00"}
+          - {invoice_id: 2, invoice_number: "INV/000002", partner_id: 1, move_type: "out_invoice", invoice_state: "posted", payment_state: "paid", invoice_origin: "SO2", reversed_invoice_id: null, invoice_date: "2025-01-02", due_date: "2025-01-30", amount_untaxed: 200.00, amount_tax: 0.00, amount_total: 200.00, amount_residual: 0.00, updated_at: "2025-01-10 00:00:00"}
+          - {invoice_id: 3, invoice_number: "INV/000003", partner_id: 2, move_type: "out_invoice", invoice_state: "posted", payment_state: "not_paid", invoice_origin: "SO3", reversed_invoice_id: null, invoice_date: "2025-01-12", due_date: "2025-02-09", amount_untaxed: 500.00, amount_tax: 0.00, amount_total: 500.00, amount_residual: 500.00, updated_at: "2025-01-12 00:00:00"}
+          - {invoice_id: 4, invoice_number: "INV/000004", partner_id: 2, move_type: "out_invoice", invoice_state: "posted", payment_state: "not_paid", invoice_origin: "SO4", reversed_invoice_id: null, invoice_date: "2025-01-03", due_date: "2025-01-31", amount_untaxed: 300.00, amount_tax: 0.00, amount_total: 300.00, amount_residual: 300.00, updated_at: "2025-01-03 00:00:00"}
+          - {invoice_id: 5, invoice_number: "INV/000005", partner_id: 3, move_type: "out_invoice", invoice_state: "posted", payment_state: "paid", invoice_origin: "SO5", reversed_invoice_id: null, invoice_date: "2025-01-04", due_date: "2025-02-01", amount_untaxed: 150.00, amount_tax: 0.00, amount_total: 150.00, amount_residual: 0.00, updated_at: "2025-01-09 00:00:00"}
+          - {invoice_id: 6, invoice_number: "INV/000006", partner_id: 3, move_type: "out_invoice", invoice_state: "posted", payment_state: "paid", invoice_origin: "SO6", reversed_invoice_id: null, invoice_date: "2025-01-04", due_date: "2025-02-01", amount_untaxed: 175.00, amount_tax: 0.00, amount_total: 175.00, amount_residual: 0.00, updated_at: "2025-01-08 23:59:59"}
+      - input: ref('int_invoice_settlement')
+        format: dict
+        rows:
+          - {invoice_id: 1, paid_date: "2025-01-05", payment_term_days: 28, days_to_pay: 4, days_past_due: 0, is_overdue: false}
+          - {invoice_id: 2, paid_date: "2025-01-10", payment_term_days: 28, days_to_pay: 8, days_past_due: 0, is_overdue: false}
+          - {invoice_id: 3, paid_date: null, payment_term_days: 28, days_to_pay: null, days_past_due: 0, is_overdue: false}
+          - {invoice_id: 4, paid_date: null, payment_term_days: 28, days_to_pay: null, days_past_due: 12, is_overdue: true}
+          - {invoice_id: 5, paid_date: "2025-01-09", payment_term_days: 28, days_to_pay: 5, days_past_due: 0, is_overdue: false}
+          - {invoice_id: 6, paid_date: "2025-01-08", payment_term_days: 28, days_to_pay: 4, days_past_due: 0, is_overdue: false}
+    expect:
+      format: dict
+      rows:
+        - {invoice_id: 2, open_ar_residual: 0.00, payment_state: "paid", days_past_due: 0, is_overdue: false}
+        - {invoice_id: 3, open_ar_residual: 500.00, payment_state: "not_paid", days_past_due: 0, is_overdue: false}
+        - {invoice_id: 4, open_ar_residual: 300.00, payment_state: "not_paid", days_past_due: 12, is_overdue: true}
+        - {invoice_id: 5, open_ar_residual: 0.00, payment_state: "paid", days_past_due: 0, is_overdue: false}

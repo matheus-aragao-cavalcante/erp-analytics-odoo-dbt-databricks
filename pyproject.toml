@@ -1,0 +1,39 @@
+[project]
+name = "erp-analytics-odoo-dbt-databricks"
+version = "0.1.0"
+description = "Typed incremental Odoo ERP ingestion for finance and supply analytics"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = "MIT"
+authors = [{name = "Matheus Aragão Cavalcante"}]
+dynamic = ["dependencies"]
+
+[project.urls]
+Repository = "https://github.com/matheus-aragao-cavalcante/erp-analytics-odoo-dbt-databricks"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.in"]}
+
+[tool.setuptools.packages.find]
+include = ["ingestion"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-exclude = [".uv-cache"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.per-file-ignores]
+# Shared SQL gates are copied unmodified from the portfolio tooling.
+"scripts/dbx_offline_compile.py" = ["I001"]
+"scripts/check_databricks_sql.py" = ["I001"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
